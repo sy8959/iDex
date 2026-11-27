@@ -15,39 +15,82 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode 27.1 and show toolchain
-        # 若镜像日后改了路径，退回默认 Xcode，避免硬失败
+      - name: Select Xcode 27.1
         run: |
           if [ -d /Applications/Xcode_27.1.app ]; then
             sudo xcode-select -s /Applications/Xcode_27.1.app
           fi
           xcodebuild -version
-          echo "--- available Xcodes ---"
-          ls -d /Applications/Xcode*.app || true
-          echo "--- installed SDKs ---"
           xcodebuild -showsdks | grep -i iphoneos || true
 
-      - name: Build unsigned .app
-        # 用 -target 而不是 -scheme：仓库里没有提交共享 scheme，
-        # 在 CI 上用 -scheme 可能报 "does not contain a scheme"。
+      # 仓库里没有提交共享 scheme。旧写法 -target 在 Xcode 27 上会直接被判参数
+      # 非法（exit 64）。这里在 CI 里现生成一个共享 scheme，再走标准 scheme 构建。
+      - name: Ensure shared scheme
         run: |
-          set -euxo pipefail
+          mkdir -p iDex.xcodeproj/xcshareddata/xcschemes
+          cat > iDex.xcodeproj/xcshareddata/xcschemes/iDex.xcscheme <<'XSCHEME'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Scheme LastUpgradeVersion="2710" version="1.7">
+            <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+              <BuildActionEntries>
+                <BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES">
+                  <BuildableReference
+                    BuildableIdentifier="primary"
+                    BlueprintIdentifier="007BF022308C7972002CDCE2"
+                    BuildableName="iDex.app"
+                    BlueprintName="iDex"
+                    ReferencedContainer="container:iDex.xcodeproj"/>
+                </BuildActionEntry>
+              </BuildActionEntries>
+            </BuildAction>
+            <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES">
+              <Testables/>
+            </TestAction>
+            <LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="YES">
+              <BuildableProductRunnable runnableDebuggingMode="0">
+                <BuildableReference
+                  BuildableIdentifier="primary"
+                  BlueprintIdentifier="007BF022308C7972002CDCE2"
+                  BuildableName="iDex.app"
+                  BlueprintName="iDex"
+                  ReferencedContainer="container:iDex.xcodeproj"/>
+              </BuildableProductRunnable>
+            </LaunchAction>
+            <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES">
+              <BuildableProductRunnable runnableDebuggingMode="0">
+                <BuildableReference
+                  BuildableIdentifier="primary"
+                  BlueprintIdentifier="007BF022308C7972002CDCE2"
+                  BuildableName="iDex.app"
+                  BlueprintName="iDex"
+                  ReferencedContainer="container:iDex.xcodeproj"/>
+              </BuildableProductRunnable>
+            </ProfileAction>
+            <AnalyzeAction buildConfiguration="Debug"/>
+            <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
+          </Scheme>
+          XSCHEME
+          echo "--- project contents ---"
+          xcodebuild -list -project iDex.xcodeproj
+
+      - name: Build unsigned .app
+        # 只留 CODE_SIGNING_ALLOWED/REQUIRED，不再传空的 CODE_SIGN_IDENTITY
+        # （空值赋值参数在命令行上可能被判畸形）；日志同时落盘便于取证。
+        run: |
           xcodebuild build \
             -project iDex.xcodeproj \
-            -target iDex \
+            -scheme iDex \
             -configuration Release \
-            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGNING_REQUIRED=NO 2>&1 | tee build.log
 
       - name: Package into unsigned IPA
         run: |
           set -euxo pipefail
-          APP=$(find build -maxdepth 6 -type d -name "iDex.app" | head -n 1)
+          APP=$(find build -type d -name "iDex.app" -print -quit)
           test -n "$APP"
-          test -d "$APP"
           echo "Built app: $APP"
           rm -rf Payload iDex-unsigned.ipa
           mkdir -p Payload
@@ -63,11 +106,28 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Keep build log on failure
+      # 失败时把错误原文以 annotation 形式上报，方便远程定位
+      - name: Diagnose failure
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            MSG=$(grep -iE "error:|does not contain|Invalid|Unable to" -m 3 build.log \
+                  | tr '\n' '|' | tr -d '%' | cut -c1-800)
+          else
+            MSG="build.log was not created (xcodebuild failed before writing output)"
+          fi
+          if [ -z "$MSG" ]; then
+            MSG="build failed, no matching error line in build.log"
+          fi
+          echo "::error title=xcodebuild-diagnostic::${MSG}"
+          echo "===== last 80 lines of build.log ====="
+          tail -n 80 build.log 2>/dev/null || true
+
+      - name: Upload build log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build/Logs
+          path: build.log
           if-no-files-found: ignore
           retention-days: 7
