@@ -1,0 +1,73 @@
+name: Build unsigned iDex IPA
+
+# 手动触发：仓库 Actions 页面点 "Run workflow"
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build iDex (Xcode 27.1, unsigned)
+    # GitHub 托管 macOS 27 机器，预装 Xcode 27.1（默认）+ iOS 27.1 SDK
+    runs-on: xcode-27
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.1 and show toolchain
+        # 若镜像日后改了路径，退回默认 Xcode，避免硬失败
+        run: |
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app
+          fi
+          xcodebuild -version
+          echo "--- available Xcodes ---"
+          ls -d /Applications/Xcode*.app || true
+          echo "--- installed SDKs ---"
+          xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: Build unsigned .app
+        # 用 -target 而不是 -scheme：仓库里没有提交共享 scheme，
+        # 在 CI 上用 -scheme 可能报 "does not contain a scheme"。
+        run: |
+          set -euxo pipefail
+          xcodebuild build \
+            -project iDex.xcodeproj \
+            -target iDex \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package into unsigned IPA
+        run: |
+          set -euxo pipefail
+          APP=$(find build -maxdepth 6 -type d -name "iDex.app" | head -n 1)
+          test -n "$APP"
+          test -d "$APP"
+          echo "Built app: $APP"
+          rm -rf Payload iDex-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry iDex-unsigned.ipa Payload
+          ls -lh iDex-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iDex-unsigned-ipa
+          path: iDex-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Keep build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/Logs
+          if-no-files-found: ignore
+          retention-days: 7
